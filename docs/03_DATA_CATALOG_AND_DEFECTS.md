@@ -613,7 +613,7 @@ graph TD
         M --> C["6. cleanup_local_raw_files<br/>(Purge Local Raw Files)"]
         T --> C
         E --> C
-        C --> P["7. preflight_glue_check<br/>(Verify AWS Auth & 6 Glue Jobs)"]
+        C --> P["7. preflight_glue_check<br/>(Verify AWS Auth, Glue Jobs & SageMaker Pipeline)"]
     end
 
     subgraph S4["المرحلة 5: تشغيل طبقة Bronze (توازي)"]
@@ -646,9 +646,12 @@ graph TD
         G2_JOB --> G3_JOB["Gold_03_business_marts<br/>(Executive & BI Dashboards)"]
     end
 
-    subgraph S9["المرحلة 10: اكتمال خط الأنابيب"]
+    subgraph S9["المرحلة 10–12: حاجز Gold وخط ML في SageMaker واكتمال خط الأنابيب"]
         G3_JOB --> G_SYNC["10. gold_layer_completed<br/>(all_success barrier)"]
-        G_SYNC --> FIN["11. pipeline_completed<br/>(Full Lakehouse & Analytics Ready)"]
+        G_SYNC --> SM_JOB["11. trigger_sagemaker_ml_pipeline<br/>(02 -> 03 Gold-Fed XGBoost ML)"]
+        SM_JOB --> SM_SYNC["sagemaker_ml_completed"]
+        SM_SYNC --> PLAT_OPT["12. run_optional_platinum_glue_job<br/>(Optional Silver-Fed Glue)"]
+        PLAT_OPT --> FIN["pipeline_completed<br/>(Full Lakehouse & ML Ready)"]
     end
 
     style G fill:#1e3a8a,stroke:#3b82f6,stroke-width:2px,color:#fff
@@ -664,6 +667,9 @@ graph TD
     style G2_JOB fill:#b45309,stroke:#f59e0b,stroke-width:2px,color:#fff
     style G3_JOB fill:#b45309,stroke:#f59e0b,stroke-width:2px,color:#fff
     style G_SYNC fill:#374151,stroke:#9ca3af,stroke-width:2px,color:#fff
+    style SM_JOB fill:#1d4ed8,stroke:#60a5fa,stroke-width:2px,color:#fff
+    style SM_SYNC fill:#374151,stroke:#9ca3af,stroke-width:2px,color:#fff
+    style PLAT_OPT fill:#6d28d9,stroke:#a78bfa,stroke-width:2px,color:#fff
     style FIN fill:#059669,stroke:#10b981,stroke-width:2px,color:#fff
 ```
 
@@ -672,7 +678,7 @@ graph TD
 2. **`validate_raw_data_quality`**: فحص اكتمال الملفات وأحجامها والتأكد من عدم وجود ملفات فارغة قبل الشروع في الرفع.
 3. **الرفع المتوازي لـ S3**: توزيع الرفع إلى 3 مسارات متزامنة وفق نمط التقسيم المعتمد (Master/Snapshot، Transactions Partitioned، Event Streams).
 4. **`cleanup_local_raw_files`**: مسح الملفات الخام المحلية فور نجاح الرفع للحفاظ على مساحة التخزين في خادم Airflow.
-5. **`preflight_glue_check`**: التحقق من صلاحيات AWS، الاتصال بالـ Region، وتوافر وظائف AWS Glue الـ 9 المعتمدة (3 Bronze + 3 Silver + 3 Gold).
+5. **`preflight_glue_check`**: التحقق من صلاحيات AWS، الاتصال بالـ Region، وتوافر وظائف AWS Glue الـ 9 المعتمدة (3 Bronze + 3 Silver + 3 Gold، بالإضافة لوظيفة Platinum الاختيارية) والتحقق من جاهزية `shelfmind-ml-pipeline` على Amazon SageMaker.
 6. **`Bronze Layer (Parallel)`**: تشغيل 3 وظائف Glue بالتوازي لقراءة ملفات Raw وكتابة جداول Iceberg للطبقة البرونزية.
 7. **`bronze_layer_completed`**: حاجز تزامن مشروط (`TriggerRule.ALL_SUCCESS`)؛ يمنع بدء أي وظيفة Silver إذا فشلت أي وظيفة برونزية.
 8. **`Silver Layer (Parallel)`**: تشغيل 3 وظائف Glue بالتوازي لتطبيق قواعد التنظيف ومعالجة العيوب المحقونة.
@@ -682,7 +688,8 @@ graph TD
     - `Gold_02_facts`: بناء جداول الحقائق الحبيبية (Sales, Returns, Procurement, Inventory Daily).
     - `Gold_03_business_marts`: توليد أسواق البيانات المجمعة عالية الأداء للـ BI والداشبورد.
 11. **`gold_layer_completed`**: حاجز تزامن مشروط يؤكد اكتمال واستقرار جميع جداول Gold.
-12. **`pipeline_completed`**: مؤشر اكتمال خط الأنابيب بنجاح لكافة الطبقات الأربعة (Raw ➔ Bronze ➔ Silver ➔ Gold).
+12. **`trigger_sagemaker_ml_pipeline` ➔ `sagemaker_ml_completed`**: تشغيل خط أنابيب AWS SageMaker (`shelfmind-ml-pipeline`) لتشغيل دفاتر `02` ثم `03` عبر `NotebookJobStep` لقراءة ميزات **طبقة Gold** عبر Athena وكتابة تنبؤات المخاطر إلى Platinum S3 (`gold.platinum_ml_mismatch_predictions`). راجع [`08_SAGEMAKER_ML_MISMATCH_ENGINE.md`](./08_SAGEMAKER_ML_MISMATCH_ENGINE.md).
+13. **`run_optional_platinum_glue_job` ➔ `pipeline_completed`**: تشغيل وظيفة Glue الاسترشادية الاختيارية (إذا تم ضبط `PLATINUM_GLUE_JOB_NAME`) ثم إعلان اكتمال خط الأنابيب بالكامل.
 
 ---
 

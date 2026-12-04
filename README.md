@@ -8,6 +8,7 @@
 [![AWS Athena](https://img.shields.io/badge/Query-AWS_Athena_v3-FF4F8B?logo=amazonaws&logoColor=white)](https://aws.amazon.com/athena/)
 [![Microsoft Fabric](https://img.shields.io/badge/Lakehouse-Microsoft_Fabric_OneLake-0078D4?logo=microsoft&logoColor=white)](https://www.microsoft.com/en-us/microsoft-fabric)
 [![Power BI Direct Lake](https://img.shields.io/badge/BI-Power_BI_Direct_Lake-F2C811?logo=powerbi&logoColor=black)](https://powerbi.microsoft.com/)
+[![AWS SageMaker](https://img.shields.io/badge/ML-AWS_SageMaker_%7C_XGBoost_3.2-232F3E?logo=amazonaws&logoColor=white)](https://aws.amazon.com/sagemaker/)
 [![Docker](https://img.shields.io/badge/Container-Docker_Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 
 **ShelfMind Intelligence** is an enterprise-grade, end-to-end Cloud Data Platform engineered to solve complex supply-chain, commercial, and logistics challenges in the Fast-Moving Consumer Goods (FMCG) industry. 
@@ -25,7 +26,7 @@ The platform implements an automated Medallion Lakehouse on **AWS** (S3, Glue 5.
 6. [AWS Medallion Lakehouse (PySpark & Iceberg)](#-aws-medallion-lakehouse-pyspark--iceberg)
 7. [Microsoft Fabric Mirroring & Direct Lake Semantic Layer](#-microsoft-fabric-mirroring--direct-lake-semantic-layer)
 8. [Executive Power BI Dashboard Suite](#-executive-power-bi-dashboard-suite)
-9. [Platinum Prescriptive Intelligence Engine](#-platinum-prescriptive-intelligence-engine)
+9. [Platinum Prescriptive & SageMaker ML Intelligence](#-platinum-prescriptive--sagemaker-ml-intelligence)
 10. [Data Quality & 56-Defect Taxonomy Engine](#-data-quality--56-defect-taxonomy-engine)
 11. [Project Structure](#-project-structure)
 12. [Quick Start & Deployment Guide](#-quick-start--deployment-guide)
@@ -40,12 +41,13 @@ For granular engineering specifications, architecture runbooks, and modeling dee
 | Document | Primary Focus | Link |
 | :--- | :--- | :---: |
 | **01. Architecture & Medallion** | S3 multi-bucket topology, Iceberg tables, OneLake Mirroring, Direct Lake VertiPaq | [Read Guide](./docs/01_ARCHITECTURE_AND_MEDALLION.md) |
-| **02. Pipeline Orchestration** | 11-stage Airflow DAG, barrier syncs, preflight health gates, task trees | [Read Guide](./docs/02_PIPELINE_ORCHESTRATION.md) |
+| **02. Pipeline Orchestration** | 12-stage Airflow DAG (Raw ➔ Gold ➔ SageMaker ML Pipeline), barrier syncs, preflight checks | [Read Guide](./docs/02_PIPELINE_ORCHESTRATION.md) |
 | **03. Data Catalog & 56 Defects** | 21-table typed schemas, DQDL rules, Levenshtein fuzzy matching, ground truth | [Read Guide](./docs/03_DATA_CATALOG_AND_DEFECTS.md) |
 | **04. Star Schema & Semantic Model** | Kimball modeling (5 Dims, 4 Facts, 4 Marts), 1:* relationships, DAX formulas | [Read Guide](./docs/04_STAR_SCHEMA_AND_SEMANTIC_MODEL.md) |
 | **05. Executive Dashboards Guide** | 4-page Power BI breakdown, KPI math, operational triggers, Dark Cockpit styling | [Read Guide](./docs/05_EXECUTIVE_DASHBOARDS_GUIDE.md) |
-| **06. Platinum Prescriptive Engine** | Multi-horizon forecasting, weather elasticity, FEFO spoilage, inter-DC transfers | [Read Guide](./docs/06_PLATINUM_PRESCRIPTIVE_ENGINE.md) |
-| **07. Deployment & Runbook** | Local Docker Compose setup, AWS Glue deployment, Fabric Mirroring steps, FAQ | [Read Guide](./docs/07_DEPLOYMENT_AND_RUNBOOK.md) |
+| **06. Platinum Prescriptive Engine** | Silver-fed multi-horizon forecasting, weather elasticity, FEFO spoilage, inter-DC transfers | [Read Guide](./docs/06_PLATINUM_PRESCRIPTIVE_ENGINE.md) |
+| **07. Deployment & Runbook** | Local Docker Compose setup, SageMaker pipeline upsert, AWS Glue deployment, Fabric FAQ | [Read Guide](./docs/07_DEPLOYMENT_AND_RUNBOOK.md) |
+| **08. SageMaker ML Mismatch Engine** | Gold-fed XGBoost 3.2.0 anomaly classifier, OOT validation, SHAP, Optuna champion gate | [Read Guide](./docs/08_SAGEMAKER_ML_MISMATCH_ENGINE.md) |
 
 ---
 
@@ -109,9 +111,10 @@ flowchart LR
 
     subgraph S5["5. Executive Analytics & AI"]
         PBI["Power BI Executive Dashboard<br/>(4 Dedicated Pages)"]
-        SAGEMAKER["AWS SageMaker<br/>(S3 Platinum ML Forecasts)"]
+        SAGEMAKER["AWS SageMaker Pipeline<br/>(Gold-Fed XGBoost 3.2.0 -> S3 Platinum Predictions)"]
         SEMANTIC --> PBI
-        ICE_SILVER -.-> SAGEMAKER
+        ICE_GOLD --> SAGEMAKER
+        SAGEMAKER -.-> GLUE_CATALOG
     end
 ```
 
@@ -121,9 +124,10 @@ flowchart LR
 
 | Pillar | Technology | Implementation Detail |
 | :--- | :--- | :--- |
-| **Orchestration** | Apache Airflow 2.8+ | CeleryExecutor on Docker Compose, custom health checks, 11-stage automated barrier sync execution. |
+| **Orchestration** | Apache Airflow 2.8+ | CeleryExecutor on Docker Compose, custom health checks, 12-stage barrier sync & SageMaker ML trigger. |
 | **Storage & Formats** | AWS S3 + Apache Iceberg | ACID transactions, time travel, schema evolution, and partition pruning on AWS S3. |
 | **Big Data Compute** | AWS Glue 5.0 (PySpark 3.5) | Serverless Spark jobs with automated dynamic partition overwrites, Levenshtein fuzzy matching, and DQDL. |
+| **Supervised ML & MLOps** | AWS SageMaker + XGBoost 3.2.0 | Gold-fed ledger mismatch anomaly classifier (`production_oot_v1`: OOT PR-AUC `0.8218`, Precision `1.0000`), SHAP, Optuna champion gate via `NotebookJobStep`. |
 | **Catalog Mirroring** | MS Fabric Mirrored Catalog | Open-source Iceberg metadata synchronization into OneLake Delta shortcuts with Zero-ETL maintenance. |
 | **BI Performance** | Power BI Direct Lake | In-Memory VertiPaq engine reading directly from OneLake Parquet/Iceberg files without import schedules. |
 | **Data Quality Gate** | Custom 56-Defect Taxonomy | Automated remediation for negative drift, barcode checksums, temperature unit discrepancies, and orphan records. |
@@ -140,29 +144,30 @@ The entire ingestion, quality validation, and multi-tier Glue processing pipelin
 ### Execution Trace & Task Tree
 ![Airflow Tasks Execution](images/airflow_tasks_execution.png)
 
-### 11-Stage Pipeline Workflow:
-1. **`simulate_raw_fmcg_data`**: Generates high-cardinality Egyptian FMCG transactions, inventory movements, and telemetry.
-2. **`preflight_integrity_checks`**: 41 integrity regression checks verifying data sanity before cloud transfer.
-3. **`parallel_s3_ingestion`**: Multi-threaded parallel ingestion uploading Master, Transactional, and Stream datasets into `s3://smart-lakehouse-raw/`.
-4. **`local_workspace_cleanup`**: Cleans local scratch files to conserve container resources.
-5. **`preflight_glue_validation`**: Validates AWS Glue job presence, catalog access, and IAM roles across 9 Glue jobs.
-6. **`bronze_ingestion_barrier`**: Launches 3 concurrent Bronze jobs with quarantine routing.
-7. **`barrier_bronze_completed`**: Barrier synchronization ensuring 100% Bronze table completion.
-8. **`silver_remediation_barrier`**: Launches 3 concurrent Silver cleaning jobs applying pure transformation rules.
-9. **`barrier_silver_completed`**: Barrier synchronization validating cleansed Iceberg tables.
-10. **`gold_processing_pipeline`**: Executes 3 sequential Gold jobs: Conformed Dimensions ➔ Facts ➔ Aggregated Business Marts.
-11. **`pipeline_completed`**: Health check and notifications confirming Gold availability in AWS Glue Catalog.
+### 12-Stage Pipeline Workflow:
+1. **`generate_raw_data` & `validate_raw_data_quality`**: Generates high-cardinality Egyptian FMCG transactions, inventory movements, and telemetry, then runs 41 integrity regression checks before cloud transfer.
+2. **Parallel S3 Ingestion (`ingest_master_tables_to_s3`, `ingest_transactional_tables_to_s3`, `ingest_event_and_weather_streams_to_s3`)**: Multi-threaded upload streaming Master, Transactional, and Stream datasets into `s3://smart-lakehouse/raw/`.
+3. **`cleanup_local_raw_files`**: Cleans local scratch files to conserve container resources.
+4. **`preflight_glue_check`**: Validates AWS Glue job presence across all 9 core Bronze/Silver/Gold jobs (plus optional Platinum) and verifies SageMaker Pipeline `shelfmind-ml-pipeline` in `eu-north-1`.
+5. **Bronze Layer (`glue_bronze_01_reference`, `glue_bronze_02_transactions`, `glue_bronze_03_inventory_ops`)**: Launches 3 concurrent Bronze jobs with quarantine routing.
+6. **`bronze_layer_completed`**: Barrier synchronization ensuring 100% Bronze table completion.
+7. **Silver Layer (`glue_silver_01_master_commercial`, `glue_silver_02_transactions`, `glue_silver_03_inventory_ops`)**: Launches 3 concurrent Silver cleaning jobs applying pure transformation rules.
+8. **`silver_layer_completed`**: Barrier synchronization validating cleansed Iceberg tables.
+9. **Gold Layer (`glue_gold_01_dimensions` ➔ `glue_gold_02_facts` ➔ `glue_gold_03_business_marts`)**: Executes 3 sequential Gold jobs: Conformed Dimensions ➔ Facts ➔ Aggregated Business Marts.
+10. **`gold_layer_completed`**: Gold synchronization barrier confirming Gold tables and marts are available in AWS Glue Catalog.
+11. **`trigger_sagemaker_ml_pipeline` ➔ `sagemaker_ml_completed`**: Triggers registered SageMaker Pipeline `shelfmind-ml-pipeline` (`NotebookJobStep`: `02_temporal_validation_and_shap.ipynb` ➔ `03_feature_engineering_and_tuning.ipynb`), querying **Gold** tables via Athena and writing predictions to Platinum S3 (`gold.platinum_ml_mismatch_predictions`).
+12. **`run_optional_platinum_glue_job` ➔ `pipeline_completed`**: Optionally triggers the Glue replenishment engine if `PLATINUM_GLUE_JOB_NAME` is configured, then emits final completion status.
 
 ---
 
 ## 🏛 AWS Medallion Lakehouse (PySpark & Iceberg)
 
 ```
-s3://smart-lakehouse-raw/          -> Raw CSV, JSON, and JSONL feeds
+s3://smart-lakehouse-raw/          -> Raw CSV, JSON, and JSONL feeds (or s3://smart-lakehouse/raw/)
 s3://smart-lakehouse-bronze/       -> Raw Iceberg tables with strict schema enforcement
 s3://smart-lakehouse-clean/        -> Cleansed, conformed Silver Iceberg tables
-s3://smart-lakehouse-gold/         -> Dimensional Kimball Star Schema & Business Marts
-s3://smart-lakehouse-platinum/     -> Machine learning features for AWS SageMaker
+s3://smart-lakehouse-gold/         -> Dimensional Kimball Star Schema, Marts & SageMaker ML Feature Source
+s3://smart-lakehouse-platinum/     -> Prescriptive replenishment & SageMaker ML predictions (s3://smart-lakehouse/platinum/ml_mismatch_predictions/)
 ```
 
 ### 1. Bronze Layer (Schema Enforcement & Quarantine)
@@ -277,9 +282,19 @@ Full defect specifications, formulas, and schema mappings are documented in:
 
 ---
 
-## 🧠 Platinum Prescriptive Intelligence Engine
+## 🧠 Platinum Prescriptive & SageMaker ML Intelligence
 
-Moving beyond standard descriptive BI and basic forecasting, **ShelfMind Intelligence** incorporates a serverless **Decision Intelligence & Prescriptive Engine** running on **AWS Glue 5.0 (PySpark)** writing to `s3://smart-lakehouse-platinum/`:
+**ShelfMind Intelligence** runs two distinct downstream intelligence workloads writing into Platinum storage:
+
+### A. AWS SageMaker ML Ledger Mismatch Engine (`Gold ➔ SageMaker ➔ Platinum`)
+- **Feature Source (Gold Layer, NOT Platinum):** Queries `gold.fact_inventory_daily_balance` joined with `gold.dim_product` (`WHERE p.is_active = true`) via Amazon Athena across **455,221** inventory snapshots (`2024-01-01` to `2024-12-30`; `688` positives = `0.1511%`).
+- **Production Champion (`production_oot_v1`):** `XGBoost 3.2.0` binary classifier trained on strict Out-of-Time temporal splits without leakage (`negative_on_hand_flag` excluded), achieving **OOT Test PR-AUC `0.8218`**, **ROC-AUC `0.9939`**, **Precision `1.0000` (0 False Positives)**, and **Recall `0.7385`**, with **SHAP** explainability and an **Optuna (20 trials)** champion-challenger promotion gate (`0.7987` challenger rejected cleanly in favor of `0.8218`).
+- **Output & Orchestration:** Daily predictions (`mismatch_risk_score`, `high_risk_alert`, `value_at_risk_egp`, `model_version`) write to `s3://smart-lakehouse/platinum/ml_mismatch_predictions/` (`gold.platinum_ml_mismatch_predictions`), orchestrated by Airflow Stage 11 via [`sagemaker_pipeline/register_pipeline.py`](./sagemaker_pipeline/register_pipeline.py).
+👉 Complete ML Documentation: **[docs/08_SAGEMAKER_ML_MISMATCH_ENGINE.md](./docs/08_SAGEMAKER_ML_MISMATCH_ENGINE.md)**  
+👉 Notebooks: **[`shelfmind-ai-model/`](./shelfmind-ai-model/)**
+
+### B. AWS Glue Prescriptive Replenishment Engine (`Silver ➔ Glue PySpark ➔ Platinum`)
+Moving beyond standard descriptive BI, a serverless **Decision Intelligence & Prescriptive Engine** runs on **AWS Glue 5.0 (PySpark)** consuming Silver data and writing to `platinum.smart_replenishment_recommendations`:
 
 👉 Complete Engine Documentation: **[docs/06_PLATINUM_PRESCRIPTIVE_ENGINE.md](./docs/06_PLATINUM_PRESCRIPTIVE_ENGINE.md)**  
 👉 PySpark Implementation: **[`glue_jobs/platinum/platinum_replenishment_engine.py`](./glue_jobs/platinum/platinum_replenishment_engine.py)**
@@ -304,7 +319,7 @@ Moving beyond standard descriptive BI and basic forecasting, **ShelfMind Intelli
 ├── smart_warehouse_theme.json           # Custom Power BI Executive Theme
 ├── README.md                             # Platform architecture & executive documentation
 ├── dags/
-│   └── dag_raw_ingestion_s3.py          # Unified end-to-end Airflow DAG (11 Stages)
+│   └── dag_raw_ingestion_s3.py          # Unified end-to-end Airflow DAG (12 Stages: Glue + SageMaker ML)
 ├── data_generator/                       # FMCG simulation & defect injector engine
 │   ├── config.py                         # Regional profiles, DCs & product hierarchy
 │   ├── defect_catalog.csv               # Formal catalog of 56 supply chain defects
@@ -315,12 +330,13 @@ Moving beyond standard descriptive BI and basic forecasting, **ShelfMind Intelli
 ├── docs/                                # Technical Documentation Suite
 │   ├── README.md                        # Documentation index & architecture navigation
 │   ├── 01_ARCHITECTURE_AND_MEDALLION.md # S3 topology, Iceberg tables & Direct Lake
-│   ├── 02_PIPELINE_ORCHESTRATION.md     # Airflow 11-stage pipeline & DAG topology
+│   ├── 02_PIPELINE_ORCHESTRATION.md     # Airflow 12-stage pipeline (Glue + SageMaker ML)
 │   ├── 03_DATA_CATALOG_AND_DEFECTS.md   # 21-table schemas & 56-defect taxonomy
 │   ├── 04_STAR_SCHEMA_AND_SEMANTIC_MODEL.md # Kimball Star Schema & DAX measures
 │   ├── 05_EXECUTIVE_DASHBOARDS_GUIDE.md # 4-page Power BI user & KPI guide
 │   ├── 06_PLATINUM_PRESCRIPTIVE_ENGINE.md   # Decision Intelligence & Multi-Horizon engine
-│   └── 07_DEPLOYMENT_AND_RUNBOOK.md     # Deployment runbook, Fabric setup & FAQ
+│   ├── 07_DEPLOYMENT_AND_RUNBOOK.md     # Deployment runbook, Fabric setup & FAQ
+│   └── 08_SAGEMAKER_ML_MISMATCH_ENGINE.md # Gold-fed SageMaker XGBoost ML mismatch engine
 ├── glue_jobs/                           # AWS Glue 5.0 PySpark Lakehouse scripts
 │   ├── lakehouse_config.py              # Typed schemas, bucket endpoints & DQDL rules
 │   ├── common_utils.py                  # PySpark Iceberg publishers & partition managers
@@ -331,6 +347,13 @@ Moving beyond standard descriptive BI and basic forecasting, **ShelfMind Intelli
 │   ├── gold/                            # Gold dimensional Glue jobs (01, 02, 03)
 │   └── platinum/                        # Prescriptive decision & replenishment engine
 │       └── platinum_replenishment_engine.py
+├── sagemaker_pipeline/                  # AWS SageMaker NotebookJobStep pipeline registration
+│   └── register_pipeline.py             # Upserts shelfmind-ml-pipeline (02 -> 03) in eu-north-1
+├── shelfmind-ai-model/                  # AWS SageMaker ML notebooks (XGBoost 3.2.0, SHAP, Optuna)
+│   ├── 00_system_check.ipynb            # Role, XGBoost 3.2.0 & 455,221-row class balance check
+│   ├── 01_xgboost_baseline.ipynb        # Stratified 70/15/15 baseline model exploration
+│   ├── 02_temporal_validation_and_shap.ipynb # Production OOT champion (PR-AUC 0.8218) + SHAP
+│   └── 03_feature_engineering_and_tuning.ipynb # Gold SQL window features, Optuna HPO & gate
 ├── images/                              # Architecture blueprints & dashboard screenshots
 │   ├── architecture_overview.png        # System architecture diagram
 │   ├── airflow_dag_graph.png            # Airflow DAG topology graph
@@ -359,9 +382,11 @@ cp .env.example .env
 Update `.env` with your AWS credentials, S3 bucket names, and Airflow settings:
 ```ini
 AWS_DEFAULT_REGION=eu-north-1
-S3_RAW_BUCKET=smart-lakehouse-raw
+S3_RAW_BUCKET=smart-lakehouse
 AWS_ACCESS_KEY_ID=your_access_key
 AWS_SECRET_ACCESS_KEY=your_secret_key
+SAGEMAKER_PIPELINE_NAME=shelfmind-ml-pipeline
+REQUIRE_SAGEMAKER_PIPELINE=true
 DATA_GENERATOR_PROFILE=full
 DATA_GENERATOR_SEED=42
 DATA_INJECT_DEFECTS=true
@@ -373,9 +398,13 @@ docker compose up -d
 ```
 Access the Airflow UI at `http://localhost:8080` (Default credentials configured in `.env`).
 
-### 3. Trigger End-to-End Pipeline
+### 3. Register SageMaker Pipeline & Trigger End-to-End Pipeline
+- Register (or update) `shelfmind-ml-pipeline` on SageMaker Notebook Instance `shelfmind-ai`:
+```bash
+python /home/ec2-user/SageMaker/shelfmind-project/sagemaker_pipeline/register_pipeline.py
+```
 - Unpause the DAG: `smart_warehouse_lakehouse_end_to_end` in the Airflow Web UI.
-- Alternatively, trigger via CLI:
+- Alternatively, trigger via CLI (or pass `{"skip_sagemaker": true}` in conf for ETL-only runs):
 ```bash
 docker compose exec airflow-webserver airflow dags trigger smart_warehouse_lakehouse_end_to_end
 ```

@@ -11,7 +11,7 @@ Complete Architecture & Workflow:
                             - Ledger Streams     : raw/inventory_transactions/year=YYYY/month=MM/day=DD/<file>.jsonl.gz
                             - Weather Streams    : raw/weather_daily/year=YYYY/month=MM/<file>.json
 4. [Local Cleanup]        : Automatically purges all local raw files from disk after successful S3 ingestion.
-5. [Glue Pre-Flight]      : Verifies AWS credentials, region, and readiness of all 6 AWS Glue Jobs.
+5. [Glue & SM Pre-Flight]  : Verifies AWS credentials, region, readiness of all 9 AWS Glue Jobs, and SageMaker Pipeline.
 6. [Bronze Layer Parallel]: Concurrently executes all 3 Bronze AWS Glue Jobs:
                             - Bronze_01_reference   (Reference/Master tables -> Bronze Iceberg)
                             - Bronze_02_transactions (Sales Orders, POs, Receipts -> Bronze Iceberg)
@@ -28,7 +28,9 @@ Complete Architecture & Workflow:
                             - Gold_02_facts              (Granular Facts: fact_sales, returns, receipts, daily inventory)
                             - Gold_03_business_marts     (Executive Marts: sales & margin, supplier OTIF, inventory risk, DC ops)
 11. [Gold Sync Barrier]   : Synchronization point (all_success) confirming all Gold tables are ready.
-12. [Pipeline Completion] : Final validation marker confirming successful end-to-end lakehouse run.
+12. [SageMaker ML Pipeline]: Triggers registered AWS SageMaker Pipeline (`shelfmind-ml-pipeline`) executing:
+                            - 02_temporal_validation_and_shap.ipynb -> 03_feature_engineering_and_tuning.ipynb
+13. [Platinum & Completion]: Runs optional Glue Platinum replenishment job (if configured) and marks end-to-end completion.
 
 Core Principles:
 ================================================================================
@@ -38,9 +40,11 @@ Core Principles:
 """
 
 import os
+import re
 import sys
 import json
 import gzip
+import time
 import shutil
 from datetime import datetime, timedelta
 
@@ -104,8 +108,16 @@ def load_env_variables() -> dict:
 # Initial load at parse time
 load_env_variables()
 
-AWS_REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+AWS_REGION = os.environ.get("AWS_DEFAULT_REGION", "eu-north-1")
 AWS_CONN_ID = os.environ.get("AIRFLOW_AWS_CONN_ID", None)
+
+SAGEMAKER_PIPELINE_NAME = os.environ.get("SAGEMAKER_PIPELINE_NAME", "shelfmind-ml-pipeline")
+SAGEMAKER_ROLE_ARN = os.environ.get(
+    "SAGEMAKER_ROLE_ARN",
+    "arn:aws:iam::014512980425:role/SmartLakeSageMakerExecutionRole",
+)
+SAGEMAKER_DEFAULT_INSTANCE_TYPE = os.environ.get("SAGEMAKER_JOB_INSTANCE_TYPE", "ml.g5.xlarge")
+PLATINUM_GLUE_JOB_NAME = os.environ.get("PLATINUM_GLUE_JOB_NAME", "").strip()
 
 MASTER_TABLES = [
     "product_categories", "products", "warehouses", "suppliers",
@@ -154,9 +166,9 @@ def _get_raw_data_path() -> str:
 
 
 def _get_s3_bucket() -> str:
-    """Gets target AWS S3 raw bucket name dynamically from .env."""
+    """Gets target AWS S3 lakehouse bucket name dynamically from .env."""
     load_env_variables()
-    bucket = os.environ.get("S3_RAW_BUCKET", "smart-warehouse-data-lake")
+    bucket = os.environ.get("S3_RAW_BUCKET", "smart-lakehouse")
     if not bucket:
         raise ValueError(
             "[CONFIG ERROR] 'S3_RAW_BUCKET' is not defined in .env! "
@@ -165,25 +177,30 @@ def _get_s3_bucket() -> str:
     return bucket
 
 
-def _get_s3_client():
-    """Initializes boto3 S3 client using credentials exclusively from .env."""
+def _get_aws_client(service_name: str, require_keys: bool = False):
+    """Initializes a boto3 client using dynamic .env settings (with optional IAM role fallback)."""
     load_env_variables()
     aws_access_key = os.environ.get("AWS_ACCESS_KEY_ID")
     aws_secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
-    aws_region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    aws_region = os.environ.get("AWS_DEFAULT_REGION", "eu-north-1")
 
-    if not aws_access_key or not aws_secret_key:
+    if require_keys and (not aws_access_key or not aws_secret_key):
         raise ValueError(
             "[CONFIG ERROR] Missing AWS credentials in .env! "
             "Ensure AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are set in your .env file."
         )
 
-    return boto3.client(
-        "s3",
-        aws_access_key_id=aws_access_key,
-        aws_secret_access_key=aws_secret_key,
-        region_name=aws_region
-    )
+    client_kwargs = {"region_name": aws_region}
+    if aws_access_key and aws_secret_key:
+        client_kwargs["aws_access_key_id"] = aws_access_key
+        client_kwargs["aws_secret_access_key"] = aws_secret_key
+
+    return boto3.client(service_name, **client_kwargs)
+
+
+def _get_s3_client():
+    """Initializes boto3 S3 client using credentials exclusively from .env."""
+    return _get_aws_client("s3", require_keys=True)
 
 
 def _upload_file_to_s3(s3_client, local_path: str, bucket_name: str, key_name: str):
@@ -423,35 +440,51 @@ def cleanup_local_raw_files(**context):
 
 
 # ==============================================================================
-# Task 7: Pre-Flight Check for AWS Glue Lakehouse Jobs
+# Task 7: Pre-Flight Check for AWS Glue Lakehouse Jobs & SageMaker Pipeline
 # ==============================================================================
+def _get_sagemaker_runtime_settings(context) -> tuple[dict, bool, str]:
+    """Resolves dag_run.conf, skip_sagemaker flag, and SageMaker pipeline name consistently."""
+    dag_run = context.get("dag_run")
+    conf = (dag_run.conf or {}) if dag_run else {}
+    skip_sagemaker = str(conf.get("skip_sagemaker", "false")).lower() in ("true", "1", "yes")
+    pipeline_name = conf.get(
+        "sagemaker_pipeline_name",
+        os.environ.get("SAGEMAKER_PIPELINE_NAME", SAGEMAKER_PIPELINE_NAME),
+    )
+    return conf, skip_sagemaker, pipeline_name
+
+
 def preflight_glue_check(**context):
     """
-    Validates AWS credentials and verifies that all 6 Glue jobs exist
-    and are accessible before launching the DPU cluster runs.
+    Validates AWS credentials and verifies that all 9 Bronze/Silver/Gold Glue jobs
+    (plus optional Platinum Glue job) and the SageMaker ML pipeline exist before DPU runs.
     """
     load_env_variables()
-    aws_region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    aws_region = os.environ.get("AWS_DEFAULT_REGION", "eu-north-1")
     aws_access_key = os.environ.get("AWS_ACCESS_KEY_ID")
     aws_secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
     s3_bucket = _get_s3_bucket()
+    _, skip_sagemaker, sm_pipeline_name = _get_sagemaker_runtime_settings(context)
+    require_sagemaker = (
+        not skip_sagemaker
+        and os.environ.get("REQUIRE_SAGEMAKER_PIPELINE", "true").lower() in ("true", "1", "yes")
+    )
+    platinum_job = os.environ.get("PLATINUM_GLUE_JOB_NAME", PLATINUM_GLUE_JOB_NAME).strip()
 
     print("================================================================================")
-    print("  [*] Task 7: Verifying AWS Glue Lakehouse Prerequisites                        ")
+    print("  [*] Task 7: Verifying AWS Glue & SageMaker Lakehouse Prerequisites            ")
     print("================================================================================")
-    print(f"  * AWS Region:       {aws_region}")
-    print(f"  * S3 Bucket:        s3://{s3_bucket}")
-    print(f"  * AWS Credentials:  {'[CONFIGURED]' if aws_access_key and aws_secret_key else '[MISSING]'}")
+    print(f"  * AWS Region:          {aws_region}")
+    print(f"  * S3 Bucket:           s3://{s3_bucket}")
+    print(f"  * SageMaker Pipeline:  {sm_pipeline_name} (required={require_sagemaker}, skip={skip_sagemaker})")
+    print(f"  * AWS Credentials:     {'[CONFIGURED]' if aws_access_key and aws_secret_key else '[IAM/DEFAULT CHAIN]'}")
 
-    session_kwargs = {"region_name": aws_region}
-    if aws_access_key and aws_secret_key:
-        session_kwargs["aws_access_key_id"] = aws_access_key
-        session_kwargs["aws_secret_access_key"] = aws_secret_key
-
-    client = boto3.client("glue", **session_kwargs)
+    client = _get_aws_client("glue")
 
     all_jobs = GLUE_JOBS_BRONZE + GLUE_JOBS_SILVER + GLUE_JOBS_GOLD
-    print(f"\n  Checking readiness for {len(all_jobs)} AWS Glue Jobs (Bronze, Silver, Gold)...")
+    if platinum_job:
+        all_jobs = all_jobs + [platinum_job]
+    print(f"\n  Checking readiness for {len(all_jobs)} AWS Glue Jobs...")
 
     missing_jobs = []
     for job_name in all_jobs:
@@ -461,7 +494,7 @@ def preflight_glue_check(**context):
             glue_ver = job_def.get("GlueVersion", "N/A")
             worker_type = job_def.get("WorkerType", "Standard")
             num_workers = job_def.get("NumberOfWorkers", "N/A")
-            print(f"  * [OK] {job_name:<30} (Glue {glue_ver}, {num_workers} x {worker_type})")
+            print(f"  * [OK] {job_name:<32} (Glue {glue_ver}, {num_workers} x {worker_type})")
         except client.exceptions.EntityNotFoundException:
             missing_jobs.append(f"{job_name} (Job does not exist in AWS Glue)")
             print(f"  * [NOT FOUND] {job_name}")
@@ -474,10 +507,181 @@ def preflight_glue_check(**context):
             f"[PRE-FLIGHT ERROR] One or more AWS Glue jobs are inaccessible: {missing_jobs}"
         )
 
+    if skip_sagemaker:
+        print(f"  * [SKIP] SageMaker Pipeline check skipped because skip_sagemaker=true.")
+    else:
+        sm_client = _get_aws_client("sagemaker")
+        try:
+            sm_desc = sm_client.describe_pipeline(PipelineName=sm_pipeline_name)
+            print(
+                f"  * [OK] SageMaker Pipeline '{sm_pipeline_name}' "
+                f"(Status={sm_desc.get('PipelineStatus')}, ARN={sm_desc.get('PipelineArn')})"
+            )
+        except Exception as e:
+            err_code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
+            if err_code in ("AccessDeniedException", "AccessDenied", "UnauthorizedOperation"):
+                msg = (
+                    f"IAM permission denied checking SageMaker Pipeline '{sm_pipeline_name}' ({e}). "
+                    "Attach sagemaker:DescribePipeline, sagemaker:StartPipelineExecution, "
+                    "sagemaker:DescribePipelineExecution, and sagemaker:ListPipelineExecutionSteps "
+                    f"for pipeline/{sm_pipeline_name} to the Airflow IAM identity "
+                    "(or trigger with {'skip_sagemaker': true} to run Glue ETL only)."
+                )
+            else:
+                msg = (
+                    f"SageMaker Pipeline '{sm_pipeline_name}' check failed ({e}). "
+                    "Register it on notebook instance 'shelfmind-ai' via: "
+                    "python /home/ec2-user/SageMaker/shelfmind-project/sagemaker_pipeline/register_pipeline.py"
+                )
+            if require_sagemaker:
+                raise ValueError(f"[PRE-FLIGHT ERROR] {msg}") from e
+            print(f"  * [WARN] {msg}")
+
     print("================================================================================")
-    print(f"  [PRE-FLIGHT SUCCESS] All {len(all_jobs)} AWS Glue Jobs are verified and ready to run!        ")
+    print(f"  [PRE-FLIGHT SUCCESS] All {len(all_jobs)} AWS Glue Jobs & SageMaker checks passed!")
     print("================================================================================\n")
     return True
+
+
+# ==============================================================================
+# Task 8: Trigger & Monitor SageMaker ML Pipeline (NotebookJobStep Workflow)
+# ==============================================================================
+def trigger_sagemaker_ml_pipeline(**context) -> dict:
+    """
+    Triggers the registered AWS SageMaker Pipeline (`shelfmind-ml-pipeline`) after
+    upstream Gold layer tables complete, executing:
+      1) 02_temporal_validation_and_shap.ipynb
+      2) 03_feature_engineering_and_tuning.ipynb
+    Polls pipeline and per-step execution states until terminal completion.
+    """
+    load_env_variables()
+    dag_run = context.get("dag_run")
+    conf, skip_sagemaker, pipeline_name = _get_sagemaker_runtime_settings(context)
+
+    if skip_sagemaker:
+        print("[SAGEMAKER] skip_sagemaker=true provided in dag_run.conf; skipping execution.")
+        return {"status": "SKIPPED"}
+    lakehouse_bucket = _get_s3_bucket()
+    instance_type = conf.get(
+        "sagemaker_instance_type",
+        os.environ.get("SAGEMAKER_JOB_INSTANCE_TYPE", SAGEMAKER_DEFAULT_INSTANCE_TYPE),
+    )
+    poll_interval = int(os.environ.get("SAGEMAKER_POLL_INTERVAL_SEC", "30"))
+    timeout_sec = int(os.environ.get("SAGEMAKER_TIMEOUT_SEC", "5400"))
+
+    exec_dt = _get_context_date(context)
+    ds_str = exec_dt.strftime("%Y-%m-%d")
+    ds_nodash = exec_dt.strftime("%Y%m%d")
+    raw_run_id = dag_run.run_id if dag_run else f"manual-{ds_nodash}"
+    # PipelineExecutionDisplayName allows ^[a-zA-Z0-9](-*[a-zA-Z0-9]){0,81}
+    safe_suffix = re.sub(r"[^a-zA-Z0-9-]+", "-", str(raw_run_id)).strip("-")
+    display_name = f"airflow-{ds_nodash}-{safe_suffix}".strip("-")[:82].rstrip("-")
+
+    sm = _get_aws_client("sagemaker")
+
+    print("================================================================================")
+    print(f"  [*] Triggering AWS SageMaker ML Pipeline: {pipeline_name}")
+    print(f"  * Lakehouse Bucket : s3://{lakehouse_bucket}")
+    print(f"  * Instance Type    : {instance_type}")
+    print(f"  * Display Name     : {display_name}")
+    print("================================================================================")
+
+    start_resp = sm.start_pipeline_execution(
+        PipelineName=pipeline_name,
+        PipelineExecutionDisplayName=display_name,
+        PipelineExecutionDescription=(
+            f"Triggered by Airflow DAG {context['dag'].dag_id} run={raw_run_id} "
+            "after gold_layer_completed"
+        ),
+        PipelineParameters=[
+            {"Name": "ExecutionDate", "Value": ds_str},
+            {"Name": "AirflowRunId", "Value": str(raw_run_id)[:64]},
+            {"Name": "LakehouseBucket", "Value": lakehouse_bucket},
+            {"Name": "InstanceType", "Value": instance_type},
+        ],
+    )
+    exec_arn = start_resp["PipelineExecutionArn"]
+    print(f"[SAGEMAKER] Execution started: {exec_arn}")
+
+    seen_step_states: dict[str, str] = {}
+    deadline = time.monotonic() + timeout_sec
+
+    while True:
+        desc = sm.describe_pipeline_execution(PipelineExecutionArn=exec_arn)
+        status = desc["PipelineExecutionStatus"]
+
+        steps_resp = sm.list_pipeline_execution_steps(PipelineExecutionArn=exec_arn)
+        steps = steps_resp.get("PipelineExecutionSteps", [])
+        for st in steps:
+            s_name = st.get("StepName", "unknown")
+            s_status = st.get("StepStatus", "Unknown")
+            if seen_step_states.get(s_name) != s_status:
+                seen_step_states[s_name] = s_status
+                meta = st.get("Metadata", {})
+                print(f"[SAGEMAKER STEP] {s_name:<36} -> {s_status} {meta if s_status == 'Failed' else ''}")
+
+        if status == "Succeeded":
+            print(f"[SAGEMAKER] Pipeline execution succeeded: {exec_arn}")
+            return {
+                "status": status,
+                "pipeline_name": pipeline_name,
+                "pipeline_execution_arn": exec_arn,
+                "steps": seen_step_states,
+            }
+
+        if status in ("Failed", "Stopped"):
+            failure_reason = desc.get("FailureReason", "No failure reason returned by SageMaker")
+            failed_details = [
+                f"{st.get('StepName')}: {st.get('FailureReason')}"
+                for st in steps
+                if st.get("StepStatus") == "Failed" and st.get("FailureReason")
+            ]
+            raise RuntimeError(
+                f"[SAGEMAKER FAIL] Execution {exec_arn} ended with status={status}. "
+                f"Reason={failure_reason}. StepErrors={failed_details}"
+            )
+
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"[SAGEMAKER TIMEOUT] Execution {exec_arn} did not finish within {timeout_sec}s "
+                f"(last status={status}, steps={seen_step_states})"
+            )
+
+        time.sleep(poll_interval)
+
+
+# ==============================================================================
+# Task 9: Optional Post-SageMaker Glue Platinum Job
+# ==============================================================================
+def run_optional_platinum_glue_job(**context):
+    """Runs PLATINUM_GLUE_JOB_NAME after SageMaker if configured in .env."""
+    load_env_variables()
+    job_name = os.environ.get("PLATINUM_GLUE_JOB_NAME", PLATINUM_GLUE_JOB_NAME).strip()
+    if not job_name:
+        print("[PLATINUM] No standalone PLATINUM_GLUE_JOB_NAME configured; Platinum output managed by SageMaker notebooks.")
+        return {"status": "SKIPPED"}
+
+    glue = _get_aws_client("glue")
+    s3_bucket = _get_s3_bucket()
+    run_id = glue.start_job_run(
+        JobName=job_name,
+        Arguments={
+            "--RAW_S3_PATH": f"s3://{s3_bucket}/raw",
+            "--WAREHOUSE_S3_PATH": f"s3://{s3_bucket}",
+            "--datalake-formats": "iceberg",
+        },
+    )["JobRunId"]
+    print(f"[PLATINUM] Started Glue job {job_name} (JobRunId={run_id})")
+
+    while True:
+        jr = glue.get_job_run(JobName=job_name, RunId=run_id)["JobRun"]
+        state = jr["JobRunState"]
+        if state == "SUCCEEDED":
+            print(f"[PLATINUM] Glue job {job_name} SUCCEEDED.")
+            return {"status": state, "job_run_id": run_id}
+        if state in ("FAILED", "TIMEOUT", "STOPPED", "ERROR"):
+            raise RuntimeError(f"[PLATINUM FAIL] {job_name} ended in state={state}: {jr.get('ErrorMessage')}")
+        time.sleep(15)
 
 
 # ==============================================================================
@@ -495,13 +699,13 @@ DEFAULT_ARGS = {
 with DAG(
     dag_id="smart_warehouse_lakehouse_end_to_end",
     default_args=DEFAULT_ARGS,
-    description="End-to-End: Raw Ingestion -> S3 -> Bronze (Parallel) -> Barrier -> Silver (Parallel)",
+    description="End-to-End: Raw -> S3 -> Bronze -> Silver -> Gold -> SageMaker ML Pipeline",
     # schedule="@daily",
     schedule=None,
     start_date=datetime(2024, 1, 1),
     catchup=False,
     max_active_runs=1,
-    tags=["warehouse", "lakehouse", "s3", "glue", "bronze", "silver", "iceberg", "end_to_end"],
+    tags=["warehouse", "lakehouse", "s3", "glue", "sagemaker", "iceberg", "end_to_end"],
     doc_md=__doc__,
 ) as dag:
 
@@ -555,7 +759,7 @@ with DAG(
     )
 
     # Dynamic Glue Job Script Arguments
-    s3_bucket_name = os.environ.get("S3_RAW_BUCKET", "smart-warehouse-data-lake")
+    s3_bucket_name = os.environ.get("S3_RAW_BUCKET", "smart-lakehouse")
     glue_script_args = {
         "--RAW_S3_PATH": f"s3://{s3_bucket_name}/raw",
         "--WAREHOUSE_S3_PATH": f"s3://{s3_bucket_name}",
@@ -696,8 +900,28 @@ with DAG(
     )
 
     # --------------------------------------------------------------------------
-    # Stage 11: Pipeline Completion Marker
+    # Stage 11: AWS SageMaker ML Pipeline (Notebook 02 -> Notebook 03)
     # --------------------------------------------------------------------------
+    t_sagemaker_ml = PythonOperator(
+        task_id="trigger_sagemaker_ml_pipeline",
+        python_callable=trigger_sagemaker_ml_pipeline,
+        trigger_rule=TriggerRule.ALL_SUCCESS,
+    )
+
+    t_sagemaker_completed = EmptyOperator(
+        task_id="sagemaker_ml_completed",
+        trigger_rule=TriggerRule.ALL_SUCCESS,
+    )
+
+    # --------------------------------------------------------------------------
+    # Stage 12: Optional Glue Platinum Replenishment Engine + Completion Marker
+    # --------------------------------------------------------------------------
+    t_platinum_optional = PythonOperator(
+        task_id="run_optional_platinum_glue_job",
+        python_callable=run_optional_platinum_glue_job,
+        trigger_rule=TriggerRule.ALL_SUCCESS,
+    )
+
     t_pipeline_completed = EmptyOperator(
         task_id="pipeline_completed",
         trigger_rule=TriggerRule.ALL_SUCCESS,
@@ -712,7 +936,7 @@ with DAG(
     # 2. Validate -> Parallel S3 Ingestion
     t_validate >> [t_master, t_transactional, t_events]
 
-    # 3. Parallel S3 Ingestion -> Local Cleanup -> Glue Pre-Flight
+    # 3. Parallel S3 Ingestion -> Local Cleanup -> Glue & SageMaker Pre-Flight
     [t_master, t_transactional, t_events] >> t_cleanup >> t_preflight
 
     # 4. Glue Pre-Flight -> Parallel Bronze Execution
@@ -730,6 +954,6 @@ with DAG(
     # 8. Silver Barrier -> Gold Dimensions -> Gold Facts -> Gold Marts -> Gold Barrier
     t_silver_completed >> t_gold_01 >> t_gold_02 >> t_gold_03 >> t_gold_completed
 
-    # 9. Gold Barrier -> Final Pipeline Completed Marker
-    t_gold_completed >> t_pipeline_completed
+    # 9. Gold Barrier -> SageMaker ML Pipeline -> Optional Platinum -> Pipeline Completed
+    t_gold_completed >> t_sagemaker_ml >> t_sagemaker_completed >> t_platinum_optional >> t_pipeline_completed
 

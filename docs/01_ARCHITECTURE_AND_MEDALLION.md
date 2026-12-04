@@ -14,16 +14,17 @@ flowchart TD
         PLATINUM[("s3://smart-lakehouse-platinum/<br/>(Apache Iceberg / Prescriptive ML Marts)")]
     end
 
-    subgraph S2["Compute Tier: Serverless AWS Glue 5.0 (PySpark 3.5)"]
+    subgraph S2["Compute Tier: Serverless AWS Glue 5.0 & AWS SageMaker ML"]
         G_BRONZE["Bronze Jobs (x3)<br/>Schema Enforcement & Quarantine"]
         G_SILVER["Silver Jobs (x3)<br/>Fuzzy Remediation & DQDL"]
         G_GOLD["Gold Jobs (x3)<br/>Kimball Dimensional Marts"]
-        G_PLATINUM["Platinum Job<br/>Prescriptive Intelligence Engine"]
+        G_PLATINUM["Glue Platinum Job (Optional)<br/>Silver-Fed Prescriptive Replenishment"]
+        SM_ML["AWS SageMaker Pipeline (shelfmind-ml-pipeline)<br/>Gold-Fed XGBoost 3.2.0 Mismatch ML"]
     end
 
     subgraph S3["Metadata & Governance"]
         GLUE_CATALOG[("AWS Glue Data Catalog<br/>(Iceberg Metadata v2)")]
-        ATHENA["AWS Athena v3<br/>(Ad-Hoc Serverless SQL)"]
+        ATHENA["AWS Athena v3<br/>(Ad-Hoc SQL & ML Feature Extraction)"]
     end
 
     subgraph S4["Consumption Tier: Microsoft Fabric & Direct Lake"]
@@ -36,6 +37,7 @@ flowchart TD
     BRONZE --> G_SILVER --> CLEAN
     CLEAN --> G_GOLD --> GOLD
     CLEAN --> G_PLATINUM --> PLATINUM
+    GOLD --> ATHENA --> SM_ML --> PLATINUM
 
     BRONZE & CLEAN & GOLD & PLATINUM -.-> GLUE_CATALOG
     GLUE_CATALOG --> ATHENA
@@ -71,10 +73,11 @@ flowchart TD
 * **Role:** Kimball Star Schema dimensional models and aggregated business marts.
 * **Contents:** 5 Conformed Dimensions (`dim_customer`, `dim_date`, `dim_product`, `dim_supplier`, `dim_warehouse`), 4 Facts, and 4 Marts.
 
-### 5. PLATINUM Zone (`s3://smart-lakehouse-platinum/`)
-* **Format:** Apache Iceberg.
-* **Role:** Prescriptive Intelligence and Machine Learning Feature Store.
-* **Contents:** Multi-horizon demand forecasts, thermal sensitivity scores, FEFO spoilage alerts, and inter-DC rebalancing recommendations.
+### 5. PLATINUM Zone (`s3://smart-lakehouse-platinum/` / `s3://smart-lakehouse/platinum/`)
+* **Format:** Apache Iceberg & Partitioned Parquet.
+* **Role:** Prescriptive Supply Chain Decisions and Supervised ML Risk Outputs (two distinct workloads):
+  * **Silver-Fed Prescriptive Engine (AWS Glue PySpark):** Consumes conformed Silver tables to compute 7d/14d/30d replenishment orders, FEFO promotional markdowns, and inter-DC transfers (`platinum.smart_replenishment_recommendations`).
+  * **Gold-Fed ML Mismatch Detection (AWS SageMaker `XGBoost 3.2.0`):** Consumes Gold Iceberg features (`gold.fact_inventory_daily_balance` + `gold.dim_product`) via Amazon Athena, executes Out-of-Time anomaly scoring (`production_oot_v1`), and writes risk scores and financial exposure (`mismatch_risk_score`, `high_risk_alert`, `value_at_risk_egp`) to `s3://smart-lakehouse/platinum/ml_mismatch_predictions/` (`gold.platinum_ml_mismatch_predictions`). See **[08_SAGEMAKER_ML_MISMATCH_ENGINE.md](./08_SAGEMAKER_ML_MISMATCH_ENGINE.md)**.
 
 ---
 

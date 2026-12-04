@@ -4,7 +4,11 @@
 
 Standard Machine Learning models stop at predicting future demand numbers. The **ShelfMind Platinum Engine** advances from *Predictive* to *Prescriptive Decision Intelligence*, answering not just *"what will demand be?"* but **"what specific actions must the supply chain team execute today?"**
 
-The transformation runs serverlessly on **AWS Glue 5.0 (PySpark)** and saves directly to `s3://smart-lakehouse-platinum/` as an **Apache Iceberg Table**:
+> **Two Complementary Platinum Outputs:**
+> 1. **Silver-Fed Prescriptive Replenishment (This Document):** Serverless **AWS Glue 5.0 (PySpark)** job reading **Silver** tables (`platinum_replenishment_engine.py`) and writing `platinum.smart_replenishment_recommendations`. Invoked optionally via Airflow Stage 12 (`PLATINUM_GLUE_JOB_NAME`).
+> 2. **Gold-Fed Supervised ML Mismatch Detection ([`08_SAGEMAKER_ML_MISMATCH_ENGINE.md`](./08_SAGEMAKER_ML_MISMATCH_ENGINE.md)):** **AWS SageMaker (`XGBoost 3.2.0`)** reading **Gold** (`gold.fact_inventory_daily_balance` + `gold.dim_product`) via Amazon Athena — **NOT Platinum** — and writing scored anomaly alerts to `s3://smart-lakehouse/platinum/ml_mismatch_predictions/` (`gold.platinum_ml_mismatch_predictions`). Executed automatically via Airflow Stage 11 (`trigger_sagemaker_ml_pipeline`).
+
+The prescriptive replenishment transformation runs serverlessly on **AWS Glue 5.0 (PySpark)** and saves directly to `s3://smart-lakehouse-platinum/` (or `s3://smart-lakehouse/platinum/`) as an **Apache Iceberg Table**:
 👉 Script Implementation: [`glue_jobs/platinum/platinum_replenishment_engine.py`](../glue_jobs/platinum/platinum_replenishment_engine.py)
 
 ---
